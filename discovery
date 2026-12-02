@@ -1,0 +1,158 @@
+
+const decommissionGracePeriod = 24 * time.Hour
+
+// ReconcileClusters updates cluster registration and decommission
+// state after a successful, complete ACM ManagedCluster listing.
+//
+// now is provided explicitly so the 24-hour rule can be tested
+// without waiting for real time to pass.
+func ReconcileClusters(
+	ctx context.Context,
+	db *sql.DB,
+	ids []string,
+	now time.Time,
+) error {
+	now = now.UTC()
+
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if id == "" {
+			return fmt.Errorf("reconcile clusters: empty cluster ID")
+		}
+		seen[id] = struct{}{}
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin cluster reconciliation: %w", err)
+	}
+	defer tx.Rollback()
+
+	timestamp := now.Format(time.RFC3339Nano)
+
+	// Register new clusters without overwriting existing records.
+	for id := range seen {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO clusters (id, display_name, created_at)
+			VALUES (?, ?, ?)
+			ON CONFLICT(id) DO NOTHING
+		`, id, id, timestamp)
+		if err != nil {
+			return fmt.Errorf("register cluster %q: %w", id, err)
+		}
+	}
+
+	// Only active clusters participate in absence tracking.
+	// A previously revoked cluster is not automatically reactivated.
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, missing_since
+		FROM clusters
+		WHERE revoked_at IS NULL
+	`)
+	if err != nil {
+		return fmt.Errorf("list active clusters: %w", err)
+	}
+
+	type clusterState struct {
+		id           string
+		missingSince sql.NullString
+	}
+
+	var clusters []clusterState
+
+	for rows.Next() {
+		var cluster clusterState
+		if err := rows.Scan(
+			&cluster.id,
+			&cluster.missingSince,
+		); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan cluster state: %w", err)
+		}
+
+		clusters = append(clusters, cluster)
+	}
+
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("iterate cluster states: %w", err)
+	}
+
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close cluster states: %w", err)
+	}
+
+	for _, cluster := range clusters {
+		_, present := seen[cluster.id]
+
+		if present {
+			// A returning cluster resets its absence period.
+			_, err = tx.ExecContext(ctx, `
+				UPDATE clusters
+				SET missing_since = NULL
+				WHERE id = ? AND revoked_at IS NULL
+			`, cluster.id)
+			if err != nil {
+				return fmt.Errorf(
+					"clear absence for %q: %w",
+					cluster.id,
+					err,
+				)
+			}
+			continue
+		}
+
+		if !cluster.missingSince.Valid {
+			// First successful reconcile where this cluster is absent.
+			_, err = tx.ExecContext(ctx, `
+				UPDATE clusters
+				SET missing_since = ?
+				WHERE id = ? AND revoked_at IS NULL
+			`, timestamp, cluster.id)
+			if err != nil {
+				return fmt.Errorf(
+					"record absence for %q: %w",
+					cluster.id,
+					err,
+				)
+			}
+			continue
+		}
+
+		firstMissing, err := time.Parse(
+			time.RFC3339Nano,
+			cluster.missingSince.String,
+		)
+		if err != nil {
+			return fmt.Errorf(
+				"parse absence timestamp for %q: %w",
+				cluster.id,
+				err,
+			)
+		}
+
+		if now.Sub(firstMissing) < decommissionGracePeriod {
+			continue
+		}
+
+		// Absent for at least 24 hours: revoke the cluster.
+		_, err = tx.ExecContext(ctx, `
+			UPDATE clusters
+			SET revoked_at = ?
+			WHERE id = ? AND revoked_at IS NULL
+		`, timestamp, cluster.id)
+		if err != nil {
+			return fmt.Errorf(
+				"revoke cluster %q: %w",
+				cluster.id,
+				err,
+			)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit cluster reconciliation: %w", err)
+	}
+
+	return nil
+}
