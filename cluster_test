@@ -1,0 +1,355 @@
+
+package api
+
+import (
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"git.bcbssc.com/InformationSystems/ocp_status/internal/store"
+)
+
+func newClusterReadTestDB(t *testing.T) *sql.DB {
+	t.Helper()
+
+	db, err := store.Open(
+		t.Context(),
+		filepath.Join(t.TempDir(), "clusters-test.db"),
+	)
+	if err != nil {
+		t.Fatalf("open test database: %v", err)
+	}
+
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+	return db
+}
+
+func addReadTestCluster(t *testing.T, db *sql.DB, id string, revoked bool) {
+	t.Helper()
+
+	var revokedAt any
+	if revoked {
+		revokedAt = time.Now().UTC().Format(dbTimeFormat)
+	}
+
+	_, err := db.ExecContext(t.Context(), `
+		INSERT INTO clusters
+			(id, display_name, created_at, revoked_at)
+		VALUES (?, ?, ?, ?)
+	`,
+		id,
+		"Cluster "+id,
+		time.Now().UTC().Format(dbTimeFormat),
+		revokedAt,
+	)
+	if err != nil {
+		t.Fatalf("insert cluster %s: %v", id, err)
+	}
+}
+
+func addReadTestSnapshot(
+	t *testing.T,
+	db *sql.DB,
+	id string,
+	receivedAt time.Time,
+) {
+	t.Helper()
+
+	timestamp := receivedAt.UTC().Format(dbTimeFormat)
+	raw := fmt.Sprintf(`{"cluster_id":%q,"nodes":[]}`, id)
+
+	_, err := db.ExecContext(t.Context(), `
+		INSERT INTO cluster_status_latest
+			(cluster_id, collected_at, received_at,
+			 overall_status, nodes_total, raw_payload)
+		VALUES (?, ?, ?, ?, ?, ?)
+	`,
+		id, timestamp, timestamp, "ok", 3, raw,
+	)
+	if err != nil {
+		t.Fatalf("insert latest status for %s: %v", id, err)
+	}
+}
+
+func addReadTestHistory(
+	t *testing.T,
+	db *sql.DB,
+	id string,
+	collectedAt time.Time,
+) {
+	t.Helper()
+
+	timestamp := collectedAt.UTC().Format(dbTimeFormat)
+	raw := fmt.Sprintf(`{"cluster_id":%q,"nodes":[]}`, id)
+
+	_, err := db.ExecContext(t.Context(), `
+		INSERT INTO cluster_status_history
+			(cluster_id, collected_at, received_at,
+			 overall_status, raw_payload)
+		VALUES (?, ?, ?, ?, ?)
+	`,
+		id, timestamp, timestamp, "ok", raw,
+	)
+	if err != nil {
+		t.Fatalf("insert history for %s: %v", id, err)
+	}
+}
+
+func readTestRequest(
+	t *testing.T,
+	handler http.Handler,
+	target string,
+) *httptest.ResponseRecorder {
+	t.Helper()
+
+	req := httptest.NewRequest(http.MethodGet, target, nil)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, req)
+	return response
+}
+
+func TestClusterReadList(t *testing.T) {
+	db := newClusterReadTestDB(t)
+	now := time.Now().UTC()
+
+	addReadTestCluster(t, db, "fresh", false)
+	addReadTestCluster(t, db, "soft", false)
+	addReadTestCluster(t, db, "hard", false)
+	addReadTestCluster(t, db, "never", false)
+	addReadTestCluster(t, db, "revoked", true)
+
+	addReadTestSnapshot(t, db, "fresh", now.Add(-time.Minute))
+	addReadTestSnapshot(t, db, "soft", now.Add(-4*time.Minute))
+	addReadTestSnapshot(t, db, "hard", now.Add(-31*time.Minute))
+	addReadTestSnapshot(t, db, "revoked", now.Add(-time.Minute))
+
+	handler := NewRouter(db, []byte("test-hmac-key"))
+	response := readTestRequest(t, handler, "/api/v1/clusters")
+
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s",
+			response.Code, response.Body.String())
+	}
+
+	var result struct {
+		Clusters []struct {
+			ClusterID     string  `json:"cluster_id"`
+			Staleness     string  `json:"staleness"`
+			IsStale       bool    `json:"is_stale"`
+			OverallStatus *string `json:"overall_status"`
+		} `json:"clusters"`
+	}
+
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatalf("decode cluster list: %v", err)
+	}
+
+	if len(result.Clusters) != 4 {
+		t.Fatalf("got %d clusters; want 4", len(result.Clusters))
+	}
+
+	got := make(map[string]string)
+	for _, cluster := range result.Clusters {
+		if cluster.ClusterID == "revoked" {
+			t.Fatal("revoked cluster appeared in the list")
+		}
+		got[cluster.ClusterID] = cluster.Staleness
+
+		if cluster.ClusterID == "fresh" && cluster.IsStale {
+			t.Error("fresh cluster should not be stale")
+		}
+		if cluster.ClusterID == "soft" && !cluster.IsStale {
+			t.Error("soft-stale cluster should be stale")
+		}
+		if cluster.ClusterID == "hard" && !cluster.IsStale {
+			t.Error("hard-stale cluster should be stale")
+		}
+		if cluster.ClusterID == "never" && cluster.OverallStatus != nil {
+			t.Error("never-reported cluster should not have a status")
+		}
+	}
+
+	want := map[string]string{
+		"fresh": "fresh",
+		"soft":  "soft_stale",
+		"hard":  "hard_stale",
+		"never": "never_reported",
+	}
+
+	for id, expected := range want {
+		if got[id] != expected {
+			t.Errorf("cluster %s: staleness = %q; want %q",
+				id, got[id], expected)
+		}
+	}
+}
+
+func TestClusterReadDetails(t *testing.T) {
+	db := newClusterReadTestDB(t)
+
+	addReadTestCluster(t, db, "test-cluster", false)
+	addReadTestCluster(t, db, "never", false)
+	addReadTestCluster(t, db, "revoked", true)
+	addReadTestSnapshot(t, db, "test-cluster", time.Now().UTC())
+	addReadTestSnapshot(t, db, "revoked", time.Now().UTC())
+
+	handler := NewRouter(db, []byte("test-hmac-key"))
+
+	t.Run("returns latest summary and raw payload", func(t *testing.T) {
+		response := readTestRequest(
+			t, handler, "/api/v1/clusters/test-cluster",
+		)
+
+		if response.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s",
+				response.Code, response.Body.String())
+		}
+
+		var result struct {
+			ClusterID     string          `json:"cluster_id"`
+			NodesTotal    *int64          `json:"nodes_total"`
+			OverallStatus *string         `json:"overall_status"`
+			RawPayload    json.RawMessage `json:"raw_payload"`
+		}
+
+		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		if result.ClusterID != "test-cluster" {
+			t.Errorf("cluster ID = %q", result.ClusterID)
+		}
+		if result.NodesTotal == nil || *result.NodesTotal != 3 {
+			t.Errorf("nodes_total = %v; want 3", result.NodesTotal)
+		}
+		if result.OverallStatus == nil || *result.OverallStatus != "ok" {
+			t.Errorf("overall_status = %v; want ok", result.OverallStatus)
+		}
+		if !json.Valid(result.RawPayload) {
+			t.Error("missing or invalid raw payload")
+		}
+	})
+
+	t.Run("registered cluster never reported", func(t *testing.T) {
+		response := readTestRequest(t, handler, "/api/v1/clusters/never")
+
+		if response.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s",
+				response.Code, response.Body.String())
+		}
+
+		var result struct {
+			Staleness string `json:"staleness"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		if result.Staleness != "never_reported" {
+			t.Errorf("staleness = %q; want never_reported",
+				result.Staleness)
+		}
+	})
+
+	for _, id := range []string{"unknown", "revoked"} {
+		t.Run(id+" forbidden", func(t *testing.T) {
+			response := readTestRequest(
+				t, handler, "/api/v1/clusters/"+id,
+			)
+			if response.Code != http.StatusForbidden {
+				t.Errorf("status = %d; want 403", response.Code)
+			}
+		})
+	}
+}
+
+func TestClusterReadHistory(t *testing.T) {
+	db := newClusterReadTestDB(t)
+	now := time.Now().UTC()
+
+	addReadTestCluster(t, db, "history-cluster", false)
+	addReadTestCluster(t, db, "revoked", true)
+
+	addReadTestHistory(
+		t, db, "history-cluster", now.Add(-2*time.Hour),
+	)
+	addReadTestHistory(
+		t, db, "history-cluster", now.Add(-time.Hour),
+	)
+
+	handler := NewRouter(db, []byte("test-hmac-key"))
+
+	t.Run("all history", func(t *testing.T) {
+		response := readTestRequest(
+			t, handler,
+			"/api/v1/clusters/history-cluster/history",
+		)
+		if response.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s",
+				response.Code, response.Body.String())
+		}
+
+		var result struct {
+			History []json.RawMessage `json:"history"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		if len(result.History) != 2 {
+			t.Errorf("history count = %d; want 2", len(result.History))
+		}
+	})
+
+	t.Run("history filtered by since", func(t *testing.T) {
+		since := now.Add(-90*time.Minute).
+			Format(time.RFC3339Nano)
+
+		response := readTestRequest(
+			t, handler,
+			"/api/v1/clusters/history-cluster/history?since="+since,
+		)
+		if response.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s",
+				response.Code, response.Body.String())
+		}
+
+		var result struct {
+			History []json.RawMessage `json:"history"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		if len(result.History) != 1 {
+			t.Errorf("history count = %d; want 1", len(result.History))
+		}
+	})
+
+	t.Run("invalid since", func(t *testing.T) {
+		response := readTestRequest(
+			t, handler,
+			"/api/v1/clusters/history-cluster/history?since=invalid",
+		)
+		if response.Code != http.StatusBadRequest {
+			t.Errorf("status = %d; want 400", response.Code)
+		}
+	})
+
+	for _, id := range []string{"unknown", "revoked"} {
+		t.Run(id+" forbidden", func(t *testing.T) {
+			response := readTestRequest(
+				t, handler,
+				"/api/v1/clusters/"+id+"/history",
+			)
+			if response.Code != http.StatusForbidden {
+				t.Errorf("status = %d; want 403", response.Code)
+			}
+		})
+	}
+}
