@@ -1,0 +1,346 @@
+
+package api
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"time"
+)
+
+const dbTimeFormat = "2006-01-02T15:04:05.000000000Z"
+
+type clusterInfo struct {
+	ClusterID              string          `json:"cluster_id"`
+	DisplayName            string          `json:"display_name"`
+	CollectedAt            *string         `json:"collected_at"`
+	ReceivedAt             *string         `json:"received_at"`
+	OverallStatus          *string         `json:"overall_status"`
+	NodesTotal             *int64          `json:"nodes_total"`
+	NodesNotReady          *int64          `json:"nodes_not_ready"`
+	OperatorsDegraded      *int64          `json:"operators_degraded"`
+	OperatorsProgressing   *int64          `json:"operators_progressing"`
+	MCPsUpdating           *int64          `json:"mcps_updating"`
+	MCPsDegraded           *int64          `json:"mcps_degraded"`
+	AlertsCritical         *int64          `json:"alerts_critical"`
+	AlertsWarning          *int64          `json:"alerts_warning"`
+	MaxNodeCPUPct          *float64        `json:"max_node_cpu_pct"`
+	MaxNodeMemPct          *float64        `json:"max_node_mem_pct"`
+	MaxNodePodDensityPct   *float64        `json:"max_node_pod_density_pct"`
+	IsStale                bool            `json:"is_stale"`
+	Staleness              string          `json:"staleness"`
+	LastReceivedMinutesAgo *float64        `json:"last_received_minutes_ago"`
+	RawPayload             json.RawMessage `json:"raw_payload,omitempty"`
+}
+
+type clusterHistoryItem struct {
+	CollectedAt          string          `json:"collected_at"`
+	ReceivedAt           string          `json:"received_at"`
+	OverallStatus        string          `json:"overall_status"`
+	NodesNotReady        *int64          `json:"nodes_not_ready"`
+	OperatorsDegraded    *int64          `json:"operators_degraded"`
+	MCPsDegraded         *int64          `json:"mcps_degraded"`
+	AlertsCritical       *int64          `json:"alerts_critical"`
+	MaxNodeCPUPct        *float64        `json:"max_node_cpu_pct"`
+	MaxNodeMemPct        *float64        `json:"max_node_mem_pct"`
+	MaxNodePodDensityPct *float64        `json:"max_node_pod_density_pct"`
+	RawPayload           json.RawMessage `json:"raw_payload"`
+}
+
+func nullableString(v sql.NullString) *string {
+	if !v.Valid {
+		return nil
+	}
+	return &v.String
+}
+
+func nullableInt(v sql.NullInt64) *int64 {
+	if !v.Valid {
+		return nil
+	}
+	return &v.Int64
+}
+
+func nullableFloat(v sql.NullFloat64) *float64 {
+	if !v.Valid {
+		return nil
+	}
+	return &v.Float64
+}
+
+func parseDBTime(value string) (time.Time, error) {
+	for _, layout := range []string{
+		dbTimeFormat,
+		time.RFC3339Nano,
+		"2006-01-02 15:04:05.999999999-07:00",
+		"2006-01-02 15:04:05.999999999",
+	} {
+		if parsed, err := time.Parse(layout, value); err == nil {
+			return parsed, nil
+		}
+	}
+	return time.Time{}, errors.New("invalid database timestamp")
+}
+
+func setStaleness(c *clusterInfo, now time.Time) error {
+	if c.ReceivedAt == nil {
+		c.Staleness = "never_reported"
+		return nil
+	}
+
+	received, err := parseDBTime(*c.ReceivedAt)
+	if err != nil {
+		return err
+	}
+
+	minutes := now.Sub(received).Minutes()
+	if minutes < 0 {
+		minutes = 0
+	}
+
+	c.LastReceivedMinutesAgo = &minutes
+
+	switch {
+	case minutes > 30:
+		c.Staleness = "hard_stale"
+		c.IsStale = true
+	case minutes > 3:
+		c.Staleness = "soft_stale"
+		c.IsStale = true
+	default:
+		c.Staleness = "fresh"
+	}
+	return nil
+}
+
+func writeReadJSON(w http.ResponseWriter, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+const clusterListSQL = `
+SELECT c.id, c.display_name,
+       CAST(s.collected_at AS TEXT),
+       CAST(s.received_at AS TEXT),
+       s.overall_status,
+       s.nodes_total, s.nodes_not_ready,
+       s.operators_degraded, s.operators_progressing,
+       s.mcps_updating, s.mcps_degraded,
+       s.alerts_critical, s.alerts_warning,
+       s.max_node_cpu_pct, s.max_node_mem_pct,
+       s.max_node_pod_density_pct
+FROM clusters c
+LEFT JOIN cluster_status_latest s ON s.cluster_id = c.id
+WHERE c.revoked_at IS NULL
+ORDER BY c.id`
+
+func scanCluster(rows *sql.Rows, now time.Time) (clusterInfo, error) {
+	var c clusterInfo
+	var collected, received, overall sql.NullString
+	var nodesTotal, nodesNotReady, degraded, progressing sql.NullInt64
+	var updating, mcpsDegraded, critical, warning sql.NullInt64
+	var cpu, memory, density sql.NullFloat64
+
+	err := rows.Scan(
+		&c.ClusterID, &c.DisplayName,
+		&collected, &received, &overall,
+		&nodesTotal, &nodesNotReady,
+		&degraded, &progressing,
+		&updating, &mcpsDegraded,
+		&critical, &warning,
+		&cpu, &memory, &density,
+	)
+	if err != nil {
+		return c, err
+	}
+
+	c.CollectedAt = nullableString(collected)
+	c.ReceivedAt = nullableString(received)
+	c.OverallStatus = nullableString(overall)
+	c.NodesTotal = nullableInt(nodesTotal)
+	c.NodesNotReady = nullableInt(nodesNotReady)
+	c.OperatorsDegraded = nullableInt(degraded)
+	c.OperatorsProgressing = nullableInt(progressing)
+	c.MCPsUpdating = nullableInt(updating)
+	c.MCPsDegraded = nullableInt(mcpsDegraded)
+	c.AlertsCritical = nullableInt(critical)
+	c.AlertsWarning = nullableInt(warning)
+	c.MaxNodeCPUPct = nullableFloat(cpu)
+	c.MaxNodeMemPct = nullableFloat(memory)
+	c.MaxNodePodDensityPct = nullableFloat(density)
+
+	err = setStaleness(&c, now)
+	return c, err
+}
+
+func listClustersHandler(db *sql.DB) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		rows, err := db.QueryContext(r.Context(), clusterListSQL)
+		if err != nil {
+			http.Error(w, "database read failed", http.StatusInternalServerError)
+			return
+		}
+		defer rows.Close()
+
+		clusters := make([]clusterInfo, 0)
+		now := time.Now().UTC()
+
+		for rows.Next() {
+			c, err := scanCluster(rows, now)
+			if err != nil {
+				http.Error(w, "database read failed", http.StatusInternalServerError)
+				return
+			}
+			clusters = append(clusters, c)
+		}
+		if err := rows.Err(); err != nil {
+			http.Error(w, "database read failed", http.StatusInternalServerError)
+			return
+		}
+
+		writeReadJSON(w, map[string]any{"clusters": clusters})
+	}
+}
+
+func clusterDetailsHandler(db *sql.DB) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+
+		var raw string
+		err := db.QueryRowContext(r.Context(), `
+			SELECT s.raw_payload
+			FROM clusters c
+			LEFT JOIN cluster_status_latest s ON s.cluster_id = c.id
+			WHERE c.id = ? AND c.revoked_at IS NULL
+		`, id).Scan(&raw)
+
+		if errors.Is(err, sql.ErrNoRows) {
+			// Distinguish an unknown/revoked cluster from a
+			// registered cluster with no status yet.
+			var exists int
+			checkErr := db.QueryRowContext(r.Context(),
+				`SELECT 1 FROM clusters
+				 WHERE id = ? AND revoked_at IS NULL`,
+				id,
+			).Scan(&exists)
+
+			if errors.Is(checkErr, sql.ErrNoRows) {
+				http.Error(w, "cluster not found", http.StatusForbidden)
+				return
+			}
+			if checkErr != nil {
+				http.Error(w, "database read failed", http.StatusInternalServerError)
+				return
+			}
+
+			writeReadJSON(w, map[string]any{
+				"cluster_id": id,
+				"status":     "never_reported",
+			})
+			return
+		}
+		if err != nil {
+			http.Error(w, "database read failed", http.StatusInternalServerError)
+			return
+		}
+
+		writeReadJSON(w, map[string]any{
+			"cluster_id":  id,
+			"raw_payload": json.RawMessage(raw),
+		})
+	}
+}
+
+func clusterHistoryHandler(db *sql.DB) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+
+		var exists int
+		err := db.QueryRowContext(r.Context(),
+			`SELECT 1 FROM clusters
+			 WHERE id = ? AND revoked_at IS NULL`, id,
+		).Scan(&exists)
+
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "cluster not found", http.StatusForbidden)
+			return
+		}
+		if err != nil {
+			http.Error(w, "database read failed", http.StatusInternalServerError)
+			return
+		}
+
+		query := `
+			SELECT CAST(collected_at AS TEXT),
+			       CAST(received_at AS TEXT),
+			       overall_status,
+			       nodes_not_ready, operators_degraded,
+			       mcps_degraded, alerts_critical,
+			       max_node_cpu_pct, max_node_mem_pct,
+			       max_node_pod_density_pct, raw_payload
+			FROM cluster_status_history
+			WHERE cluster_id = ?`
+
+		args := []any{id}
+
+		if since := r.URL.Query().Get("since"); since != "" {
+			parsed, err := time.Parse(time.RFC3339Nano, since)
+			if err != nil {
+				http.Error(w, "invalid since timestamp", http.StatusBadRequest)
+				return
+			}
+			query += " AND collected_at >= ?"
+			args = append(args, parsed.UTC().Format(dbTimeFormat))
+		}
+
+		query += " ORDER BY collected_at DESC, id DESC"
+
+		rows, err := db.QueryContext(r.Context(), query, args...)
+		if err != nil {
+			http.Error(w, "database read failed", http.StatusInternalServerError)
+			return
+		}
+		defer rows.Close()
+
+		history := make([]clusterHistoryItem, 0)
+
+		for rows.Next() {
+			var item clusterHistoryItem
+			var nodes, operators, mcps, alerts sql.NullInt64
+			var cpu, memory, density sql.NullFloat64
+			var raw string
+
+			err := rows.Scan(
+				&item.CollectedAt, &item.ReceivedAt,
+				&item.OverallStatus,
+				&nodes, &operators, &mcps, &alerts,
+				&cpu, &memory, &density, &raw,
+			)
+			if err != nil {
+				http.Error(w, "database read failed", http.StatusInternalServerError)
+				return
+			}
+
+			item.NodesNotReady = nullableInt(nodes)
+			item.OperatorsDegraded = nullableInt(operators)
+			item.MCPsDegraded = nullableInt(mcps)
+			item.AlertsCritical = nullableInt(alerts)
+			item.MaxNodeCPUPct = nullableFloat(cpu)
+			item.MaxNodeMemPct = nullableFloat(memory)
+			item.MaxNodePodDensityPct = nullableFloat(density)
+			item.RawPayload = json.RawMessage(raw)
+
+			history = append(history, item)
+		}
+		if err := rows.Err(); err != nil {
+			http.Error(w, "database read failed", http.StatusInternalServerError)
+			return
+		}
+
+		writeReadJSON(w, map[string]any{
+			"cluster_id": id,
+			"history":    history,
+		})
+	}
+}
